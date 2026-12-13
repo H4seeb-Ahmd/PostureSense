@@ -1,196 +1,59 @@
-#include <Wire.h>
-#include <math.h>
+// ... (previous constants) ...
+const int BUTTON_PIN = 4;
 
-// Hardware Pins
-const int MPU_ADDR = 0x68;
-const int MPU_VCC_PIN = 3; // MPU6050 VCC
-const int SDA_PIN = 6;     // MPU6050 SDA
-const int SCL_PIN = 7;     // MPU6050 SCL
-const int MOTOR_PIN = 10;  // 1k ohm -> 2N2222 base
+bool rawButtonState = HIGH;
+bool debouncedButtonState = HIGH;
+unsigned long lastDebounceTime = 0;
+const unsigned long DEBOUNCE_DELAY = 30;
 
-// Baselines and Thresholds
-float baseX = 0, baseZ = 0, gyroY_offset = 0;
-float currentAngleY = 0;
-float forwardThresholdX = 25.0;              // Forward slouch threshold [x] (degrees: vibrates from x to 90)
-float backThresholdX = 25.0;                 // Backward slouch threshold [y] (degrees: vibrates from 360-y to 90)
-unsigned long slouchTimeThresholdMs = 0;     // Default vibration delay (ms)
+unsigned long buttonPressStartTime = 0;
+bool isButtonHeld = false;
+bool longPressTriggered = false;
+const unsigned long LONG_PRESS_DURATION = 1500;
 
-// Temporal & Slouch Logic Variables
-unsigned long prevTime = 0;
-unsigned long slouchStartTime = 0;
-bool isSlouching = false;
-
-float normalize360(float angle) {
-  angle = fmod(angle, 360.0);
-  if (angle < 0) {
-    angle += 360.0;
-  }
-  return angle;
-}
-
-// Forward tilt -> 0..180 (e.g., 20.0, 30.0)
-// Backward tilt -> 360 - angle (e.g., 340.0 for 20 deg back, 330.0 for 30 deg back)
-float getDisplayAngle(float normX) {
-  float ang = normalize360(normX);
-  if (ang == 0.0f) {
-    return 0.0f;
-  }
-  return 360.0f - ang;
-}
-
-// Signed tilt magnitude: positive = forward (0..180), negative = backward (-180..0)
-float getSignedTiltMagnitude(float normX) {
-  float disp = getDisplayAngle(normX);
-  if (disp <= 180.0f) {
-    return disp;
-  } else {
-    return disp - 360.0f;
-  }
-}
-
-// Magnitude of slouch (0..180 deg) for either forward or backward tilt
-float getSlouchMagnitude(float normX) {
-  return fabsf(getSignedTiltMagnitude(normX));
-}
-
-// Forward: vibrates from x to 90 deg; Backward: vibrates from y to 90 deg (360-y on display)
-bool isPastSlouchThreshold(float normX) {
-  float signedMag = getSignedTiltMagnitude(normX);
-  if (signedMag >= 0.0f) {
-    return (signedMag >= forwardThresholdX && signedMag <= 90.0f);
-  } else {
-    float backMag = -signedMag;
-    return (backMag >= backThresholdX && backMag <= 90.0f);
-  }
-}
-
-void wakeMPU6050() {
-  pinMode(MPU_VCC_PIN, OUTPUT);
-  digitalWrite(MPU_VCC_PIN, HIGH);
-  delay(80);
-
-  Wire.begin(SDA_PIN, SCL_PIN);
-  delay(20);
-
-  Wire.beginTransmission(MPU_ADDR);
-  Wire.write(0x6B); // PWR_MGMT_1
-  Wire.write(0x00); // Wake up
-  Wire.endTransmission(true);
-
-  Wire.beginTransmission(MPU_ADDR);
-  Wire.write(0x1B); // GYRO_CONFIG
-  Wire.write(0x08); // +/- 500 deg/s
-  Wire.endTransmission(true);
-  delay(50);
-}
-
-void calibrateSensor() {
-  Serial.println("[CALIBRATE] Zeroing all axes to 0...");
-  long sumUserX = 0, sumUserY = 0, sumUserZ = 0, sumGyroUserY = 0;
-
-  for (int i = 0; i < 200; i++) {
-    Wire.beginTransmission(MPU_ADDR);
-    Wire.write(0x3B);
-    Wire.endTransmission(false);
-    Wire.requestFrom(MPU_ADDR, 14, true);
-
-    int16_t physX = Wire.read() << 8 | Wire.read();
-    int16_t physY = Wire.read() << 8 | Wire.read();
-    int16_t physZ = Wire.read() << 8 | Wire.read();
-    for (int j = 0; j < 2; j++) Wire.read(); // Skip Temp
-
-    int16_t physGyroX = Wire.read() << 8 | Wire.read();
-    int16_t physGyroY = Wire.read() << 8 | Wire.read();
-    int16_t physGyroZ = Wire.read() << 8 | Wire.read();
-    (void)physGyroX;
-    (void)physGyroZ;
-
-    sumUserX += physX;
-    sumUserY += physY;
-    sumUserZ += physZ;
-    sumGyroUserY += physGyroY;
-
-    delay(10);
-  }
-
-  float avgUserX = (sumUserX / 200.0) / 16384.0;
-  float avgUserY = (sumUserY / 200.0) / 16384.0;
-  float avgUserZ = (sumUserZ / 200.0) / 16384.0;
-
-  baseX = atan2(avgUserZ, avgUserY) * 180.0 / PI;
-  baseZ = atan2(avgUserX, avgUserY) * 180.0 / PI;
-  gyroY_offset = sumGyroUserY / 200.0;
-
-  currentAngleY = 0.0;
-  prevTime = millis();
-  isSlouching = false;
-  digitalWrite(MOTOR_PIN, LOW);
-
-  Serial.println("Zeroed! System is at 0, 0, 0");
-}
-
-void setup() {
-  Serial.begin(115200);
-
-  pinMode(MPU_VCC_PIN, OUTPUT);
-  digitalWrite(MPU_VCC_PIN, HIGH);
-  pinMode(MOTOR_PIN, OUTPUT);
-  digitalWrite(MOTOR_PIN, LOW);
-
-  delay(200);
-  wakeMPU6050();
-  delay(1500);
-  calibrateSensor();
-}
-
-void loop() {
-  unsigned long now = millis();
-
-  Wire.beginTransmission(MPU_ADDR);
-  Wire.write(0x3B);
-  Wire.endTransmission(false);
-  Wire.requestFrom(MPU_ADDR, 14, true);
-
-  float physX = (int16_t)(Wire.read() << 8 | Wire.read()) / 16384.0;
-  float physY = (int16_t)(Wire.read() << 8 | Wire.read()) / 16384.0;
-  float physZ = (int16_t)(Wire.read() << 8 | Wire.read()) / 16384.0;
-  for (int i = 0; i < 2; i++) Wire.read(); // Skip Temp
-  int16_t physGyroX = Wire.read() << 8 | Wire.read();
-  int16_t physGyroY = Wire.read() << 8 | Wire.read();
-  int16_t physGyroZ = Wire.read() << 8 | Wire.read();
-  (void)physGyroX;
-  (void)physGyroZ;
-
-  float absAngleX = atan2(physZ, physY) * 180.0 / PI;
-  float absAngleZ = atan2(physX, physY) * 180.0 / PI;
-
-  float finalAngleX = absAngleX - baseX;
-  float finalAngleZ = absAngleZ - baseZ;
-
-  float dt = (now - prevTime) / 1000.0;
-  prevTime = now;
-
-  float gyroRateY = (physGyroY - gyroY_offset) / 65.5;
-  currentAngleY += gyroRateY * dt;
-
-  float printX = normalize360(finalAngleX);
-  float printZ = normalize360(finalAngleZ);
-  (void)printZ;
-
-  // Slouch Detection Logic (Forward or Back Slouch)
-  if (isPastSlouchThreshold(printX)) {
-    if (!isSlouching) {
-      isSlouching = true;
-      slouchStartTime = now;
+void setThresholdFromCurrentAngle(float printX) {
+  float signedMag = getSignedTiltMagnitude(printX);
+  float mag = fabsf(signedMag);
+  if (mag > 1.0f && mag <= 90.0f) {
+    if (signedMag >= 0.0f) {
+      forwardThresholdX = mag;
+      Serial.println(">>> NEW FWD THRESHOLD: " + String(forwardThresholdX, 1) + " deg <<<");
     } else {
-      if (now - slouchStartTime >= slouchTimeThresholdMs) {
-        digitalWrite(MOTOR_PIN, HIGH);
-      }
+      backThresholdX = mag;
+      Serial.println(">>> NEW BACK THRESHOLD: " + String(backThresholdX, 1) + " deg <<<");
     }
   } else {
-    isSlouching = false;
-    digitalWrite(MOTOR_PIN, LOW);
+    Serial.println("[ERROR] Slouch forward or back to set a valid threshold.");
   }
+}
 
-  delay(20);
+// Inside setup():
+// pinMode(BUTTON_PIN, INPUT_PULLUP);
+
+// Inside loop():
+bool reading = digitalRead(BUTTON_PIN);
+if (reading != rawButtonState) {
+  rawButtonState = reading;
+  lastDebounceTime = now;
+}
+if ((now - lastDebounceTime) > DEBOUNCE_DELAY) {
+  debouncedButtonState = rawButtonState;
+}
+
+bool buttonPressed = (debouncedButtonState == LOW);
+if (buttonPressed) {
+  if (!isButtonHeld) {
+    isButtonHeld = true;
+    longPressTriggered = false;
+    buttonPressStartTime = now;
+  } else if (!longPressTriggered && (now - buttonPressStartTime >= LONG_PRESS_DURATION)) {
+    longPressTriggered = true;
+    setThresholdFromCurrentAngle(printX);
+  }
+} else if (isButtonHeld) {
+  unsigned long holdDuration = now - buttonPressStartTime;
+  isButtonHeld = false;
+  if (!longPressTriggered && holdDuration > 10 && holdDuration < LONG_PRESS_DURATION) {
+    calibrateSensor();
+  }
 }
