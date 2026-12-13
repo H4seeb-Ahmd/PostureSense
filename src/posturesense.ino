@@ -9,6 +9,9 @@ const int SCL_PIN = 7;     // MPU6050 SCL
 const int BUTTON_PIN = 4;  // Active-low push button to GND
 const int MOTOR_PIN = 10;  // 1k ohm -> 2N2222 base
 
+// System Power / Sleep State
+bool isSystemActive = true;
+
 // Baselines and Thresholds
 float baseX = 0, baseZ = 0, gyroY_offset = 0;
 float currentAngleY = 0;
@@ -21,7 +24,7 @@ unsigned long prevTime = 0;
 unsigned long slouchStartTime = 0;
 bool isSlouching = false;
 
-// Button Press & Hold Logic Variables
+// Button Press, Hold & Multi-Tap Logic Variables
 bool rawButtonState = HIGH;
 bool debouncedButtonState = HIGH;
 unsigned long lastDebounceTime = 0;
@@ -32,8 +35,13 @@ bool isButtonHeld = false;
 bool longPressTriggered = false;
 const unsigned long LONG_PRESS_DURATION = 1500; // 1.5s hold to set threshold
 
+uint8_t tapCount = 0;
+unsigned long lastTapReleaseTime = 0;
+const unsigned long MULTI_TAP_WINDOW = 800; // Max ms between taps
+
 // Forward declarations
 void calibrateSensor();
+void setSystemState(bool active);
 
 float normalize360(float angle) {
   angle = fmod(angle, 360.0);
@@ -99,6 +107,21 @@ void wakeMPU6050() {
   delay(50);
 }
 
+void sleepMPU6050() {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x6B); // PWR_MGMT_1
+  Wire.write(0x40); // Sleep bit
+  Wire.endTransmission(true);
+  delay(10);
+
+  Wire.end();
+  pinMode(SDA_PIN, INPUT);
+  pinMode(SCL_PIN, INPUT);
+
+  pinMode(MPU_VCC_PIN, OUTPUT);
+  digitalWrite(MPU_VCC_PIN, LOW);
+}
+
 void calibrateSensor() {
   Serial.println("[CALIBRATE] Zeroing all axes to 0...");
   long sumUserX = 0, sumUserY = 0, sumUserZ = 0, sumGyroUserY = 0;
@@ -142,6 +165,24 @@ void calibrateSensor() {
   digitalWrite(MOTOR_PIN, LOW);
 
   Serial.println("Zeroed! System is at 0, 0, 0");
+}
+
+void setSystemState(bool active) {
+  isSystemActive = active;
+  tapCount = 0;
+  isButtonHeld = false;
+  longPressTriggered = false;
+  isSlouching = false;
+  digitalWrite(MOTOR_PIN, LOW);
+
+  if (isSystemActive) {
+    Serial.println(">>> SYSTEM ON (ACTIVE) <<<");
+    wakeMPU6050();
+    calibrateSensor();
+  } else {
+    Serial.println(">>> SYSTEM OFF (SLEEP MODE) <<<");
+    sleepMPU6050();
+  }
 }
 
 void setThresholdFromCurrentAngle(float printX) {
@@ -188,38 +229,43 @@ void loop() {
     debouncedButtonState = rawButtonState;
   }
 
-  Wire.beginTransmission(MPU_ADDR);
-  Wire.write(0x3B);
-  Wire.endTransmission(false);
-  Wire.requestFrom(MPU_ADDR, 14, true);
+  float printX = 0.0;
+  float printZ = 0.0;
 
-  float physX = (int16_t)(Wire.read() << 8 | Wire.read()) / 16384.0;
-  float physY = (int16_t)(Wire.read() << 8 | Wire.read()) / 16384.0;
-  float physZ = (int16_t)(Wire.read() << 8 | Wire.read()) / 16384.0;
-  for (int i = 0; i < 2; i++) Wire.read(); // Skip Temp
-  int16_t physGyroX = Wire.read() << 8 | Wire.read();
-  int16_t physGyroY = Wire.read() << 8 | Wire.read();
-  int16_t physGyroZ = Wire.read() << 8 | Wire.read();
-  (void)physGyroX;
-  (void)physGyroZ;
+  if (isSystemActive) {
+    Wire.beginTransmission(MPU_ADDR);
+    Wire.write(0x3B);
+    Wire.endTransmission(false);
+    Wire.requestFrom(MPU_ADDR, 14, true);
 
-  float absAngleX = atan2(physZ, physY) * 180.0 / PI;
-  float absAngleZ = atan2(physX, physY) * 180.0 / PI;
+    float physX = (int16_t)(Wire.read() << 8 | Wire.read()) / 16384.0;
+    float physY = (int16_t)(Wire.read() << 8 | Wire.read()) / 16384.0;
+    float physZ = (int16_t)(Wire.read() << 8 | Wire.read()) / 16384.0;
+    for (int i = 0; i < 2; i++) Wire.read(); // Skip Temp
+    int16_t physGyroX = Wire.read() << 8 | Wire.read();
+    int16_t physGyroY = Wire.read() << 8 | Wire.read();
+    int16_t physGyroZ = Wire.read() << 8 | Wire.read();
+    (void)physGyroX;
+    (void)physGyroZ;
 
-  float finalAngleX = absAngleX - baseX;
-  float finalAngleZ = absAngleZ - baseZ;
+    float absAngleX = atan2(physZ, physY) * 180.0 / PI;
+    float absAngleZ = atan2(physX, physY) * 180.0 / PI;
 
-  float dt = (now - prevTime) / 1000.0;
-  prevTime = now;
+    float finalAngleX = absAngleX - baseX;
+    float finalAngleZ = absAngleZ - baseZ;
 
-  float gyroRateY = (physGyroY - gyroY_offset) / 65.5;
-  currentAngleY += gyroRateY * dt;
+    float dt = (now - prevTime) / 1000.0;
+    prevTime = now;
 
-  float printX = normalize360(finalAngleX);
-  float printZ = normalize360(finalAngleZ);
-  (void)printZ;
+    float gyroRateY = (physGyroY - gyroY_offset) / 65.5;
+    currentAngleY += gyroRateY * dt;
 
-  // Button Press and Hold Handling
+    printX = normalize360(finalAngleX);
+    printZ = normalize360(finalAngleZ);
+    (void)printZ;
+  }
+
+  // Button Press, Hold, and Triple-Tap Handling
   bool buttonPressed = (debouncedButtonState == LOW);
 
   if (buttonPressed) {
@@ -227,8 +273,9 @@ void loop() {
       isButtonHeld = true;
       longPressTriggered = false;
       buttonPressStartTime = now;
-    } else if (!longPressTriggered && (now - buttonPressStartTime >= LONG_PRESS_DURATION)) {
+    } else if (isSystemActive && !longPressTriggered && (now - buttonPressStartTime >= LONG_PRESS_DURATION)) {
       longPressTriggered = true;
+      tapCount = 0;
       setThresholdFromCurrentAngle(printX);
     }
   } else {
@@ -237,24 +284,38 @@ void loop() {
       isButtonHeld = false;
 
       if (!longPressTriggered && holdDuration > 10 && holdDuration < LONG_PRESS_DURATION) {
-        calibrateSensor();
+        tapCount++;
+        lastTapReleaseTime = now;
+
+        if (tapCount >= 3) {
+          setSystemState(!isSystemActive);
+        }
       }
     }
   }
 
-  // Slouch Detection Logic (Forward or Back Slouch)
-  if (isPastSlouchThreshold(printX)) {
-    if (!isSlouching) {
-      isSlouching = true;
-      slouchStartTime = now;
-    } else {
-      if (now - slouchStartTime >= slouchTimeThresholdMs) {
-        digitalWrite(MOTOR_PIN, HIGH);
-      }
+  if (!isButtonHeld && tapCount > 0 && tapCount < 3 && (now - lastTapReleaseTime > MULTI_TAP_WINDOW)) {
+    if (isSystemActive && tapCount == 1) {
+      calibrateSensor();
     }
-  } else {
-    isSlouching = false;
-    digitalWrite(MOTOR_PIN, LOW);
+    tapCount = 0;
+  }
+
+  // Slouch Detection Logic (Forward or Back Slouch, Only when ON)
+  if (isSystemActive) {
+    if (isPastSlouchThreshold(printX)) {
+      if (!isSlouching) {
+        isSlouching = true;
+        slouchStartTime = now;
+      } else {
+        if (now - slouchStartTime >= slouchTimeThresholdMs) {
+          digitalWrite(MOTOR_PIN, HIGH);
+        }
+      }
+    } else {
+      isSlouching = false;
+      digitalWrite(MOTOR_PIN, LOW);
+    }
   }
 
   delay(20);
