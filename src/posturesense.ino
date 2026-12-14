@@ -1,5 +1,13 @@
 #include <Wire.h>
 #include <math.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
+
+// BLE UUIDs (Nordic UART Service style)
+#define SERVICE_UUID           "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
+#define CHARACTERISTIC_TX_UUID "6E400003-B5A3-F393-E0A9-E50E24DCCA9E" // ESP32 -> App
 
 // Hardware Pins
 const int MPU_ADDR = 0x68;
@@ -15,14 +23,15 @@ bool isSystemActive = true;
 // Baselines and Thresholds
 float baseX = 0, baseZ = 0, gyroY_offset = 0;
 float currentAngleY = 0;
-float forwardThresholdX = 25.0;              // Forward slouch threshold [x] (degrees: vibrates from x to 90)
-float backThresholdX = 25.0;                 // Backward slouch threshold [y] (degrees: vibrates from 360-y to 90)
-unsigned long slouchTimeThresholdMs = 0;     // Default vibration delay (ms)
+float forwardThresholdX = 25.0;               // Forward slouch threshold [x] (degrees: vibrates from x to 90)
+float backThresholdX = 25.0;                  // Backward slouch threshold [y] (degrees: vibrates from 360-y to 90)
+unsigned long slouchTimeThresholdMs = 0;  // Default vibration delay (ms)
 
 // Temporal & Slouch Logic Variables
 unsigned long prevTime = 0;
 unsigned long slouchStartTime = 0;
 bool isSlouching = false;
+unsigned long lastBleNotifyTime = 0;
 
 // Button Press, Hold & Multi-Tap Logic Variables
 bool rawButtonState = HIGH;
@@ -39,9 +48,15 @@ uint8_t tapCount = 0;
 unsigned long lastTapReleaseTime = 0;
 const unsigned long MULTI_TAP_WINDOW = 800; // Max ms between taps
 
+// BLE State
+BLEServer *pServer = nullptr;
+BLECharacteristic *pTxCharacteristic = nullptr;
+bool bleDeviceConnected = false;
+
 // Forward declarations
 void calibrateSensor();
 void setSystemState(bool active);
+void sendAppTelemetry(float printX);
 
 float normalize360(float angle) {
   angle = fmod(angle, 360.0);
@@ -87,6 +102,48 @@ bool isPastSlouchThreshold(float normX) {
   }
 }
 
+void bleSendLine(const String &msg) {
+  Serial.println(msg);
+  if (bleDeviceConnected && pTxCharacteristic != nullptr) {
+    String payload = msg + "\n";
+    pTxCharacteristic->setValue(payload.c_str());
+    pTxCharacteristic->notify();
+  }
+}
+
+class MyServerCallbacks : public BLEServerCallbacks {
+  void onConnect(BLEServer *server) override {
+    bleDeviceConnected = true;
+    Serial.println("[BLE] Phone connected");
+  }
+
+  void onDisconnect(BLEServer *server) override {
+    bleDeviceConnected = false;
+    Serial.println("[BLE] Phone disconnected, restarting advertising...");
+    server->getAdvertising()->start();
+  }
+};
+
+void initBLE() {
+  BLEDevice::init("PostureMonitor-C3");
+  pServer = BLEDevice::createServer();
+  pServer->setCallbacks(new MyServerCallbacks());
+
+  BLEService *pService = pServer->createService(SERVICE_UUID);
+
+  pTxCharacteristic = pService->createCharacteristic(
+      CHARACTERISTIC_TX_UUID,
+      BLECharacteristic::PROPERTY_NOTIFY | BLECharacteristic::PROPERTY_READ);
+  pTxCharacteristic->addDescriptor(new BLE2902());
+
+  pService->start();
+  BLEAdvertising *pAdvertising = BLEDevice::getAdvertising();
+  pAdvertising->addServiceUUID(SERVICE_UUID);
+  pAdvertising->setScanResponse(true);
+  BLEDevice::startAdvertising();
+  Serial.println("[BLE] Advertising as PostureMonitor-C3");
+}
+
 void wakeMPU6050() {
   pinMode(MPU_VCC_PIN, OUTPUT);
   digitalWrite(MPU_VCC_PIN, HIGH);
@@ -123,7 +180,7 @@ void sleepMPU6050() {
 }
 
 void calibrateSensor() {
-  Serial.println("[CALIBRATE] Zeroing all axes to 0...");
+  bleSendLine("[CALIBRATE] Zeroing all axes to 0...");
   long sumUserX = 0, sumUserY = 0, sumUserZ = 0, sumGyroUserY = 0;
 
   for (int i = 0; i < 200; i++) {
@@ -164,7 +221,7 @@ void calibrateSensor() {
   isSlouching = false;
   digitalWrite(MOTOR_PIN, LOW);
 
-  Serial.println("Zeroed! System is at 0, 0, 0");
+  bleSendLine("Zeroed! System is at 0, 0, 0");
 }
 
 void setSystemState(bool active) {
@@ -176,11 +233,11 @@ void setSystemState(bool active) {
   digitalWrite(MOTOR_PIN, LOW);
 
   if (isSystemActive) {
-    Serial.println(">>> SYSTEM ON (ACTIVE) <<<");
+    bleSendLine(">>> SYSTEM ON (ACTIVE) <<<");
     wakeMPU6050();
     calibrateSensor();
   } else {
-    Serial.println(">>> SYSTEM OFF (SLEEP MODE) <<<");
+    bleSendLine(">>> SYSTEM OFF (SLEEP MODE) <<<");
     sleepMPU6050();
   }
 }
@@ -191,14 +248,27 @@ void setThresholdFromCurrentAngle(float printX) {
   if (mag > 1.0f && mag <= 90.0f) {
     if (signedMag >= 0.0f) {
       forwardThresholdX = mag;
-      Serial.println(">>> NEW FWD THRESHOLD SET BY HOLD: " + String(forwardThresholdX, 1) + " deg <<<");
+      bleSendLine(">>> NEW FWD THRESHOLD SET BY HOLD: " + String(forwardThresholdX, 1) + " deg <<<");
     } else {
       backThresholdX = mag;
-      Serial.println(">>> NEW BACK THRESHOLD SET BY HOLD: " + String(backThresholdX, 1) + " deg <<<");
+      bleSendLine(">>> NEW BACK THRESHOLD SET BY HOLD: " + String(backThresholdX, 1) + " deg <<<");
     }
   } else {
-    Serial.println("[ERROR] Slouch forward or back to set a valid threshold.");
+    bleSendLine("[ERROR] Slouch forward or back to set a valid threshold.");
   }
+}
+
+void sendAppTelemetry(float printX) {
+  float dispAngle = getDisplayAngle(printX);
+  float delaySec = slouchTimeThresholdMs / 1000.0f;
+  String status = isSystemActive ? "ON" : "OFF";
+
+  String line = "Angle: " + String(dispAngle, 1) +
+                " | Fwd: " + String(forwardThresholdX, 1) +
+                " | Back: " + String(backThresholdX, 1) +
+                " | Delay: " + String(delaySec, 1) +
+                "s | Status: " + status;
+  bleSendLine(line);
 }
 
 void setup() {
@@ -209,6 +279,8 @@ void setup() {
   pinMode(BUTTON_PIN, INPUT_PULLUP);
   pinMode(MOTOR_PIN, OUTPUT);
   digitalWrite(MOTOR_PIN, LOW);
+
+  initBLE();
 
   delay(200);
   wakeMPU6050();
@@ -316,6 +388,14 @@ void loop() {
       isSlouching = false;
       digitalWrite(MOTOR_PIN, LOW);
     }
+
+    if (now - lastBleNotifyTime >= 200) {
+      lastBleNotifyTime = now;
+      sendAppTelemetry(printX);
+    }
+  } else if (now - lastBleNotifyTime >= 1000) {
+    lastBleNotifyTime = now;
+    sendAppTelemetry(0.0f);
   }
 
   delay(20);
