@@ -7,6 +7,7 @@
 
 // BLE UUIDs (Nordic UART Service style)
 #define SERVICE_UUID           "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
+#define CHARACTERISTIC_RX_UUID "6E400002-B5A3-F393-E0A9-E50E24DCCA9E" // App -> ESP32
 #define CHARACTERISTIC_TX_UUID "6E400003-B5A3-F393-E0A9-E50E24DCCA9E" // ESP32 -> App
 
 // Hardware Pins
@@ -52,6 +53,8 @@ const unsigned long MULTI_TAP_WINDOW = 800; // Max ms between taps
 BLEServer *pServer = nullptr;
 BLECharacteristic *pTxCharacteristic = nullptr;
 bool bleDeviceConnected = false;
+String pendingBleCommand = "";
+bool hasPendingBleCommand = false;
 
 // Forward declarations
 void calibrateSensor();
@@ -124,6 +127,17 @@ class MyServerCallbacks : public BLEServerCallbacks {
   }
 };
 
+class MyRxCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *pCharacteristic) override {
+    String rxValue = pCharacteristic->getValue().c_str();
+    rxValue.trim();
+    if (rxValue.length() > 0 && !hasPendingBleCommand) {
+      pendingBleCommand = rxValue;
+      hasPendingBleCommand = true;
+    }
+  }
+};
+
 void initBLE() {
   BLEDevice::init("PostureMonitor-C3");
   pServer = BLEDevice::createServer();
@@ -135,6 +149,11 @@ void initBLE() {
       CHARACTERISTIC_TX_UUID,
       BLECharacteristic::PROPERTY_NOTIFY | BLECharacteristic::PROPERTY_READ);
   pTxCharacteristic->addDescriptor(new BLE2902());
+
+  BLECharacteristic *pRxCharacteristic = pService->createCharacteristic(
+      CHARACTERISTIC_RX_UUID,
+      BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR);
+  pRxCharacteristic->setCallbacks(new MyRxCallbacks());
 
   pService->start();
   BLEAdvertising *pAdvertising = BLEDevice::getAdvertising();
@@ -271,6 +290,99 @@ void sendAppTelemetry(float printX) {
   bleSendLine(line);
 }
 
+void applyForwardAngle(float newAngle) {
+  if (newAngle >= 5.0f && newAngle <= 90.0f) {
+    forwardThresholdX = newAngle;
+    bleSendLine("ACK,SET_FWD_ANGLE:" + String(forwardThresholdX, 1));
+  } else {
+    bleSendLine("ERR,FWD_ANGLE_OUT_OF_RANGE (5..90 deg)");
+  }
+}
+
+void applyBackAngle(float newAngle) {
+  if (newAngle >= 5.0f && newAngle <= 90.0f) {
+    backThresholdX = newAngle;
+    bleSendLine("ACK,SET_BACK_ANGLE:" + String(backThresholdX, 1));
+  } else {
+    bleSendLine("ERR,BACK_ANGLE_OUT_OF_RANGE (5..90 deg)");
+  }
+}
+
+void applyDelayValue(String rawVal) {
+  rawVal.trim();
+  rawVal.toLowerCase();
+  long newDelayMs = -1;
+
+  if (rawVal.endsWith("s") && !rawVal.endsWith("ms")) {
+    String numPart = rawVal.substring(0, rawVal.length() - 1);
+    numPart.trim();
+    float secVal = numPart.toFloat();
+    if (secVal > 0.0f) {
+      newDelayMs = lroundf(secVal * 1000.0f);
+    }
+  } else {
+    if (rawVal.endsWith("ms")) {
+      rawVal = rawVal.substring(0, rawVal.length() - 2);
+      rawVal.trim();
+    }
+    newDelayMs = rawVal.toInt();
+  }
+
+  if (newDelayMs >= 0 && newDelayMs <= 120000) {
+    slouchTimeThresholdMs = (unsigned long)newDelayMs;
+    isSlouching = false;
+    digitalWrite(MOTOR_PIN, LOW);
+    bleSendLine("ACK,SET_DELAY_MS:" + String(slouchTimeThresholdMs));
+  } else {
+    bleSendLine("ERR,DELAY_OUT_OF_RANGE (0..120000 ms)");
+  }
+}
+
+void handleAppCommand(String cmd, float currentPrintX) {
+  cmd.trim();
+  if (cmd.length() == 0) return;
+
+  String upper = cmd;
+  upper.toUpperCase();
+
+  if (upper == "ZERO") {
+    if (!isSystemActive) {
+      setSystemState(true);
+    } else {
+      calibrateSensor();
+    }
+    bleSendLine("ACK,ZERO");
+  } else if (upper.startsWith("FWD ")) {
+    applyForwardAngle(cmd.substring(4).toFloat());
+  } else if (upper.startsWith("FWD:")) {
+    applyForwardAngle(cmd.substring(4).toFloat());
+  } else if (upper.startsWith("SET_FWD:")) {
+    applyForwardAngle(cmd.substring(8).toFloat());
+  } else if (upper.startsWith("BACK ")) {
+    applyBackAngle(cmd.substring(5).toFloat());
+  } else if (upper.startsWith("BACK:")) {
+    applyBackAngle(cmd.substring(5).toFloat());
+  } else if (upper.startsWith("SET_BACK:")) {
+    applyBackAngle(cmd.substring(9).toFloat());
+  } else if (upper.startsWith("SET_ANGLE:")) {
+    applyForwardAngle(cmd.substring(10).toFloat());
+  } else if (upper.startsWith("ANGLE ")) {
+    applyForwardAngle(cmd.substring(6).toFloat());
+  } else if (upper.startsWith("SET_DELAY_MS:")) {
+    applyDelayValue(cmd.substring(13));
+  } else if (upper.startsWith("DELAY ")) {
+    applyDelayValue(cmd.substring(6));
+  } else if (upper.startsWith("DELAY:")) {
+    applyDelayValue(cmd.substring(6));
+  } else if (upper.startsWith("DELAY_MS:")) {
+    applyDelayValue(cmd.substring(9));
+  } else if (upper == "GET_STATE") {
+    sendAppTelemetry(currentPrintX);
+  } else {
+    bleSendLine("ERR,UNKNOWN_CMD: Use FWD <x>, BACK <y>, or DELAY <ms|s>");
+  }
+}
+
 void setup() {
   Serial.begin(115200);
 
@@ -334,7 +446,13 @@ void loop() {
 
     printX = normalize360(finalAngleX);
     printZ = normalize360(finalAngleZ);
-    (void)printZ;
+  }
+
+  // Handle any command received from phone app over BLE
+  if (hasPendingBleCommand) {
+    String cmdCopy = pendingBleCommand;
+    hasPendingBleCommand = false;
+    handleAppCommand(cmdCopy, printX);
   }
 
   // Button Press, Hold, and Triple-Tap Handling
