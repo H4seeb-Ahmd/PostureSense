@@ -46,7 +46,7 @@ cd <repo-folder>
 # - Vibration Motor: GPIO 10 -> 1k ohm resistor -> 2N2222 base
 
 # 4. Flash the firmware
-# - Open hardware/firmware/posture_sense.ino in Arduino IDE
+# - Open src/posture_sense.ino in Arduino IDE
 # - Connect the ESP32-C3 via USB, select the COM/tty port, and click Upload
 
 # 5. Calibrate and test
