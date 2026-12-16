@@ -11,7 +11,7 @@
 | Haseeb Ahmed S | _Leader_ | _BMS College of Engineering, ECE, 2024-28_ | _@H4seeb-Ahmd_ |
 | Manush Basappa Angadi | _Member_ | _BMS College of Engineering, ECE, 2024-28_ | _@Chiranjeevi-1620_ |
 | Chiranjeevi S | _Member_ | _BMS College of Engineering, ECE, 2024-28_ | _@username_ |
-| Dhanyaashri P D | _Member_ | _Kempegowda Institute of Medical Sciences, MBBS, 2024-29_ | _@username_ |
+| Dhanyaashri P D | _Member_ | _Kempegowda Institute of Medical Sciences, MBBS, 2024-29_ | _@dhanyaa16_ |
 
 ## Problem
 
