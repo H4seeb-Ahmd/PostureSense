@@ -26,7 +26,7 @@ float baseX = 0, baseZ = 0, gyroY_offset = 0;
 float currentAngleY = 0;
 float forwardThresholdX = 25.0;               // Forward slouch threshold [x] (degrees: vibrates from x to 90)
 float backThresholdX = 25.0;                  // Backward slouch threshold [y] (degrees: vibrates from 360-y to 90)
-unsigned long slouchTimeThresholdMs = 0;  // Default vibration delay (ms)
+unsigned long slouchTimeThresholdMs = 5000;  // Default vibration delay (ms)
 
 // Temporal & Slouch Logic Variables
 unsigned long prevTime = 0;
