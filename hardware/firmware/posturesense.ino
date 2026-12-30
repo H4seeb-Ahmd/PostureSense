@@ -4,13 +4,14 @@
 #include <BLEServer.h>
 #include <BLEUtils.h>
 #include <BLE2902.h>
+#include "driver/gpio.h"
 
 // BLE UUIDs (Nordic UART Service style)
 #define SERVICE_UUID           "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
 #define CHARACTERISTIC_RX_UUID "6E400002-B5A3-F393-E0A9-E50E24DCCA9E" // App -> ESP32
 #define CHARACTERISTIC_TX_UUID "6E400003-B5A3-F393-E0A9-E50E24DCCA9E" // ESP32 -> App
 
-// Hardware Pins
+// Hardware Pins (unchanged)
 const int MPU_ADDR = 0x68;
 const int MPU_VCC_PIN = 3; // MPU6050 VCC
 const int SDA_PIN = 6;     // MPU6050 SDA
@@ -18,16 +19,36 @@ const int SCL_PIN = 7;     // MPU6050 SCL
 const int BUTTON_PIN = 4;  // Active-low push button to GND
 const int MOTOR_PIN = 10;  // 1k ohm -> 2N2222 base
 
+// Flip to +1.0f only if the angle briefly kicks the wrong way during fast tilts
+const float GYRO_X_SIGN = -1.0f;
+
 // System Power / Sleep State
 bool isSystemActive = true;
+bool wireInitialized = false;
+bool mpuReady = false;
+bool hasValidCalibration = false;
+uint8_t consecutiveReadFailures = 0;
+unsigned long lastRecoveryAttemptMs = 0;
+const unsigned long RECOVERY_RETRY_MS = 1500;
 
 // Baselines and Thresholds
-float baseX = 0, baseZ = 0, gyroY_offset = 0;
-float currentAngleY = 0;
-float forwardThresholdX = 25.0;               // Forward slouch threshold [x] (degrees: vibrates from x to 90)
-float backThresholdX = 25.0;                  // Backward slouch threshold [y] (degrees: vibrates from 360-y to 90)
-unsigned long slouchTimeThresholdMs = 5000;   // Default vibration delay (ms)
+float baseX = 0.0f, baseZ = 0.0f;
+float gyroX_offset = 0.0f, gyroY_offset = 0.0f;
+float filteredAngleX = 0.0f;
+float currentAngleY = 0.0f;
+float lastValidPrintX = 0.0f;
+
+float forwardThresholdX = 25.0f;             // Forward slouch threshold [x] (degrees: vibrates from x to 90)
+float backThresholdX = 25.0f;                // Backward slouch threshold [y] (degrees: vibrates from 360-y to 90)
+unsigned long slouchTimeThresholdMs = 5000;  // Default vibration delay (ms)
 const unsigned long RECOVERY_HOLD_MS = 200;  // Optimal angle hold time to stop vibration when delay > 0
+
+// Motor Soft-Start State (reduces Switched Vbat inrush droop)
+int motorPwm = 0;
+const int MOTOR_START_PWM = 120;
+const int MOTOR_RAMP_STEP = 45;
+unsigned long motorStopTime = 0;
+const unsigned long MOTOR_SPINDOWN_MS = 400; // Keep vibration-rejection filter active while motor coasts down
 
 // Temporal & Slouch Logic Variables
 unsigned long prevTime = 0;
@@ -62,23 +83,54 @@ bool hasPendingBleCommand = false;
 
 // Forward declarations
 void resetSlouchState();
-void calibrateSensor();
+bool wakeMPU6050();
+bool recoverI2CBus();
+void sleepMPU6050();
+bool calibrateSensor();
 void setSystemState(bool active);
 void sendAppTelemetry(float printX);
 
 void resetSlouchState() {
+  if (isVibrating || motorPwm > 0) {
+    motorStopTime = millis();
+  }
   isSlouching = false;
   isVibrating = false;
   isRecovering = false;
-  digitalWrite(MOTOR_PIN, LOW);
+  motorPwm = 0;
+  analogWrite(MOTOR_PIN, 0);
+}
+
+void updateMotorOutput() {
+  if (isVibrating) {
+    if (motorPwm < 255) {
+      motorPwm = (motorPwm == 0) ? MOTOR_START_PWM : min(255, motorPwm + MOTOR_RAMP_STEP);
+      analogWrite(MOTOR_PIN, motorPwm);
+    }
+  } else if (motorPwm != 0) {
+    motorPwm = 0;
+    analogWrite(MOTOR_PIN, 0);
+    motorStopTime = millis();
+  }
 }
 
 float normalize360(float angle) {
-  angle = fmod(angle, 360.0);
-  if (angle < 0) {
-    angle += 360.0;
+  angle = fmodf(angle, 360.0f);
+  if (angle < 0.0f) {
+    angle += 360.0f;
+  }
+  if (angle >= 360.0f) {
+    angle = 0.0f;
   }
   return angle;
+}
+
+float wrap180(float angle) {
+  angle = fmodf(angle + 180.0f, 360.0f);
+  if (angle < 0.0f) {
+    angle += 360.0f;
+  }
+  return angle - 180.0f;
 }
 
 // Forward tilt -> 0..180 (e.g., 20.0, 30.0)
@@ -107,14 +159,12 @@ float getSlouchMagnitude(float normX) {
 }
 
 // Forward: vibrates from x to 90 deg; Backward: vibrates from y to 90 deg (360-y on display)
+// Bad angle anywhere outside [0, forwardThresholdX] and [360 - backThresholdX, 360]
 bool isPastSlouchThreshold(float normX) {
-  float signedMag = getSignedTiltMagnitude(normX);
-  if (signedMag >= 0.0f) {
-    return (signedMag >= forwardThresholdX && signedMag <= 90.0f);
-  } else {
-    float backMag = -signedMag;
-    return (backMag >= backThresholdX && backMag <= 90.0f);
-  }
+  float disp = getDisplayAngle(normX);
+  bool inForwardSafe = (disp >= 0.0f && disp <= forwardThresholdX);
+  bool inBackwardSafe = (disp >= (360.0f - backThresholdX) && disp <= 360.0f);
+  return !(inForwardSafe || inBackwardSafe);
 }
 
 void bleSendLine(const String &msg) {
@@ -175,83 +225,218 @@ void initBLE() {
   Serial.println("[BLE] Advertising as PostureMonitor-C3");
 }
 
-void wakeMPU6050() {
-  pinMode(MPU_VCC_PIN, OUTPUT);
-  digitalWrite(MPU_VCC_PIN, HIGH);
-  delay(80);
+bool writeMPUReg(uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(reg);
+  Wire.write(val);
+  return (Wire.endTransmission(true) == 0);
+}
+
+bool readMPUReg(uint8_t reg, uint8_t &val) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission(true) != 0) {
+    return false;
+  }
+  if (Wire.requestFrom(MPU_ADDR, 1, true) != 1) {
+    return false;
+  }
+  val = Wire.read();
+  return true;
+}
+
+bool configureMPU6050() {
+  for (int i = 0; i < 5; i++) {
+    bool ok = true;
+    ok &= writeMPUReg(0x6B, 0x00); // Wake up (internal 8 MHz oscillator)
+    delay(10);
+    ok &= writeMPUReg(0x19, 0x09); // Sample rate = 100 Hz (with DLPF enabled)
+    ok &= writeMPUReg(0x1A, 0x06); // DLPF = 5 Hz (suppresses 150-250 Hz motor vibration)
+    ok &= writeMPUReg(0x1B, 0x08); // Gyro +/- 500 deg/s (65.5 LSB/deg/s)
+    ok &= writeMPUReg(0x1C, 0x00); // Accel +/- 2g (16384 LSB/g)
+
+    uint8_t pwrMgmt = 0xFF;
+    if (ok && readMPUReg(0x6B, pwrMgmt) && ((pwrMgmt & 0x40) == 0)) {
+      delay(40);
+      return true;
+    }
+    delay(30);
+  }
+  return false;
+}
+
+bool readMPURaw(int16_t &ax, int16_t &ay, int16_t &az,
+                int16_t &gx, int16_t &gy, int16_t &gz) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x3B);
+  if (Wire.endTransmission(true) != 0) {
+    return false;
+  }
+  if (Wire.requestFrom(MPU_ADDR, 14, true) != 14) {
+    return false;
+  }
+
+  ax = (int16_t)((Wire.read() << 8) | Wire.read());
+  ay = (int16_t)((Wire.read() << 8) | Wire.read());
+  az = (int16_t)((Wire.read() << 8) | Wire.read());
+  (void)Wire.read();
+  (void)Wire.read(); // Skip Temp
+  gx = (int16_t)((Wire.read() << 8) | Wire.read());
+  gy = (int16_t)((Wire.read() << 8) | Wire.read());
+  gz = (int16_t)((Wire.read() << 8) | Wire.read());
+
+  // Reject silent brownout-to-sleep (all 0) and failed bus reads (all -1 -> 135 deg)
+  if ((ax == 0 && ay == 0 && az == 0) ||
+      (ax == -1 && ay == -1 && az == -1)) {
+    return false;
+  }
+  return true;
+}
+
+// Frees a stuck I2C bus with 9 SCL clock pulses while keeping MPU_VCC_PIN steadily HIGH
+bool recoverI2CBus() {
+  if (wireInitialized) {
+    Wire.end();
+    wireInitialized = false;
+  }
+
+  pinMode(SDA_PIN, INPUT_PULLUP);
+  pinMode(SCL_PIN, OUTPUT);
+  for (int i = 0; i < 9; i++) {
+    digitalWrite(SCL_PIN, LOW);
+    delayMicroseconds(10);
+    digitalWrite(SCL_PIN, HIGH);
+    delayMicroseconds(10);
+  }
+  // Generate STOP condition
+  pinMode(SDA_PIN, OUTPUT);
+  digitalWrite(SDA_PIN, LOW);
+  delayMicroseconds(10);
+  digitalWrite(SCL_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(SDA_PIN, HIGH);
+  delayMicroseconds(10);
 
   Wire.begin(SDA_PIN, SCL_PIN);
+  Wire.setClock(50000); // 50 kHz for higher noise immunity on GPIO-powered rail
+  Wire.setTimeOut(50);
+  wireInitialized = true;
   delay(20);
 
-  Wire.beginTransmission(MPU_ADDR);
-  Wire.write(0x6B); // PWR_MGMT_1
-  Wire.write(0x00); // Wake up
-  Wire.endTransmission(true);
+  if (configureMPU6050()) {
+    mpuReady = true;
+    consecutiveReadFailures = 0;
+    prevTime = millis();
+    return true;
+  }
 
-  Wire.beginTransmission(MPU_ADDR);
-  Wire.write(0x1B); // GYRO_CONFIG
-  Wire.write(0x08); // +/- 500 deg/s
-  Wire.endTransmission(true);
-  delay(50);
+  mpuReady = false;
+  return false;
+}
+
+bool wakeMPU6050() {
+  // Keep I2C pins high-impedance BEFORE applying VCC so pull-ups do not load down GPIO 3
+  if (wireInitialized) {
+    Wire.end();
+    wireInitialized = false;
+  }
+  pinMode(SDA_PIN, INPUT);
+  pinMode(SCL_PIN, INPUT);
+
+  pinMode(MPU_VCC_PIN, OUTPUT);
+  gpio_set_drive_capability((gpio_num_t)MPU_VCC_PIN, GPIO_DRIVE_CAP_3);
+  digitalWrite(MPU_VCC_PIN, HIGH);
+  delay(150); // Allow onboard regulator and MPU6050 power-on reset to settle
+
+  Wire.begin(SDA_PIN, SCL_PIN);
+  Wire.setClock(50000);
+  Wire.setTimeOut(50);
+  wireInitialized = true;
+  delay(20);
+
+  if (configureMPU6050()) {
+    mpuReady = true;
+    consecutiveReadFailures = 0;
+    prevTime = millis();
+    return true;
+  }
+
+  // Try one bus recovery without cutting power to GPIO 3
+  if (recoverI2CBus()) {
+    return true;
+  }
+
+  mpuReady = false;
+  bleSendLine("[ERR] MPU6050 not responding on I2C");
+  return false;
 }
 
 void sleepMPU6050() {
-  Wire.beginTransmission(MPU_ADDR);
-  Wire.write(0x6B); // PWR_MGMT_1
-  Wire.write(0x40); // Sleep bit
-  Wire.endTransmission(true);
-  delay(10);
+  if (wireInitialized) {
+    writeMPUReg(0x6B, 0x40); // Sleep bit
+    delay(10);
+    Wire.end();
+    wireInitialized = false;
+  }
 
-  Wire.end();
   pinMode(SDA_PIN, INPUT);
   pinMode(SCL_PIN, INPUT);
 
   pinMode(MPU_VCC_PIN, OUTPUT);
   digitalWrite(MPU_VCC_PIN, LOW);
+  mpuReady = false;
 }
 
-void calibrateSensor() {
+bool calibrateSensor() {
+  resetSlouchState(); // Ensure motor is off while zeroing
+  delay(80);
+
+  if (!mpuReady && !recoverI2CBus()) {
+    bleSendLine("[ERR] Calibration skipped: MPU6050 not responding");
+    return false;
+  }
+
   bleSendLine("[CALIBRATE] Zeroing all axes to 0...");
-  long sumUserX = 0, sumUserY = 0, sumUserZ = 0, sumGyroUserY = 0;
+  long sumUserX = 0, sumUserY = 0, sumUserZ = 0;
+  long sumGyroUserX = 0, sumGyroUserY = 0;
+  int validSamples = 0;
 
-  for (int i = 0; i < 200; i++) {
-    Wire.beginTransmission(MPU_ADDR);
-    Wire.write(0x3B);
-    Wire.endTransmission(false);
-    Wire.requestFrom(MPU_ADDR, 14, true);
-
-    int16_t physX = Wire.read() << 8 | Wire.read();
-    int16_t physY = Wire.read() << 8 | Wire.read();
-    int16_t physZ = Wire.read() << 8 | Wire.read();
-    for (int j = 0; j < 2; j++) Wire.read(); // Skip Temp
-
-    int16_t physGyroX = Wire.read() << 8 | Wire.read();
-    int16_t physGyroY = Wire.read() << 8 | Wire.read();
-    int16_t physGyroZ = Wire.read() << 8 | Wire.read();
-    (void)physGyroX;
-    (void)physGyroZ;
-
-    sumUserX += physX;
-    sumUserY += physY;
-    sumUserZ += physZ;
-    sumGyroUserY += physGyroY;
-
+  for (int i = 0; i < 250 && validSamples < 150; i++) {
+    int16_t physX, physY, physZ, physGyroX, physGyroY, physGyroZ;
+    if (readMPURaw(physX, physY, physZ, physGyroX, physGyroY, physGyroZ)) {
+      sumUserX += physX;
+      sumUserY += physY;
+      sumUserZ += physZ;
+      sumGyroUserX += physGyroX;
+      sumGyroUserY += physGyroY;
+      validSamples++;
+    }
     delay(10);
   }
 
-  float avgUserX = (sumUserX / 200.0) / 16384.0;
-  float avgUserY = (sumUserY / 200.0) / 16384.0;
-  float avgUserZ = (sumUserZ / 200.0) / 16384.0;
+  if (validSamples < 50) {
+    bleSendLine("[ERR] Calibration failed: insufficient valid MPU6050 samples");
+    return false;
+  }
 
-  baseX = atan2(avgUserZ, avgUserY) * 180.0 / PI;
-  baseZ = atan2(avgUserX, avgUserY) * 180.0 / PI;
-  gyroY_offset = sumGyroUserY / 200.0;
+  float avgUserX = (sumUserX / (float)validSamples) / 16384.0f;
+  float avgUserY = (sumUserY / (float)validSamples) / 16384.0f;
+  float avgUserZ = (sumUserZ / (float)validSamples) / 16384.0f;
 
-  currentAngleY = 0.0;
+  baseX = atan2f(avgUserZ, avgUserY) * 180.0f / PI;
+  baseZ = atan2f(avgUserX, avgUserY) * 180.0f / PI;
+  gyroX_offset = sumGyroUserX / (float)validSamples;
+  gyroY_offset = sumGyroUserY / (float)validSamples;
+
+  filteredAngleX = 0.0f;
+  currentAngleY = 0.0f;
+  lastValidPrintX = 0.0f;
+  hasValidCalibration = true;
   prevTime = millis();
   resetSlouchState();
 
   bleSendLine("Zeroed! System is at 0, 0, 0");
+  return true;
 }
 
 void setSystemState(bool active) {
@@ -263,8 +448,9 @@ void setSystemState(bool active) {
 
   if (isSystemActive) {
     bleSendLine(">>> SYSTEM ON (ACTIVE) <<<");
-    wakeMPU6050();
-    calibrateSensor();
+    if (wakeMPU6050()) {
+      calibrateSensor();
+    }
   } else {
     bleSendLine(">>> SYSTEM OFF (SLEEP MODE) <<<");
     sleepMPU6050();
@@ -290,7 +476,7 @@ void setThresholdFromCurrentAngle(float printX) {
 void sendAppTelemetry(float printX) {
   float dispAngle = getDisplayAngle(printX);
   float delaySec = slouchTimeThresholdMs / 1000.0f;
-  String status = isSystemActive ? "ON" : "OFF";
+  String status = isSystemActive ? (mpuReady ? "ON" : "SENSOR_ERR") : "OFF";
 
   String line = "Angle: " + String(dispAngle, 1) +
                 " | Fwd: " + String(forwardThresholdX, 1) +
@@ -395,18 +581,17 @@ void handleAppCommand(String cmd, float currentPrintX) {
 void setup() {
   Serial.begin(115200);
 
-  pinMode(MPU_VCC_PIN, OUTPUT);
-  digitalWrite(MPU_VCC_PIN, HIGH);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
   pinMode(MOTOR_PIN, OUTPUT);
-  digitalWrite(MOTOR_PIN, LOW);
+  analogWrite(MOTOR_PIN, 0);
+
+  // Power up and calibrate MPU6050 BEFORE starting BLE so radio spikes
+  // do not disturb sensor startup on GPIO 3.
+  if (wakeMPU6050()) {
+    calibrateSensor();
+  }
 
   initBLE();
-
-  delay(200);
-  wakeMPU6050();
-  delay(1500);
-  calibrateSensor();
 }
 
 void loop() {
@@ -422,39 +607,76 @@ void loop() {
     debouncedButtonState = rawButtonState;
   }
 
-  float printX = 0.0;
-  float printZ = 0.0;
+  float printX = lastValidPrintX;
+  bool gotValidSample = false;
 
   if (isSystemActive) {
-    Wire.beginTransmission(MPU_ADDR);
-    Wire.write(0x3B);
-    Wire.endTransmission(false);
-    Wire.requestFrom(MPU_ADDR, 14, true);
+    if (!mpuReady) {
+      if (now - lastRecoveryAttemptMs >= RECOVERY_RETRY_MS) {
+        lastRecoveryAttemptMs = now;
+        // Soft bus recovery only (keeps GPIO 3 steadily HIGH)
+        if (recoverI2CBus() && !hasValidCalibration) {
+          calibrateSensor();
+        }
+      }
+    } else {
+      int16_t rawAX, rawAY, rawAZ, rawGX, rawGY, rawGZ;
+      if (readMPURaw(rawAX, rawAY, rawAZ, rawGX, rawGY, rawGZ)) {
+        consecutiveReadFailures = 0;
+        gotValidSample = true;
 
-    float physX = (int16_t)(Wire.read() << 8 | Wire.read()) / 16384.0;
-    float physY = (int16_t)(Wire.read() << 8 | Wire.read()) / 16384.0;
-    float physZ = (int16_t)(Wire.read() << 8 | Wire.read()) / 16384.0;
-    for (int i = 0; i < 2; i++) Wire.read(); // Skip Temp
-    int16_t physGyroX = Wire.read() << 8 | Wire.read();
-    int16_t physGyroY = Wire.read() << 8 | Wire.read();
-    int16_t physGyroZ = Wire.read() << 8 | Wire.read();
-    (void)physGyroX;
-    (void)physGyroZ;
+        float physX = rawAX / 16384.0f;
+        float physY = rawAY / 16384.0f;
+        float physZ = rawAZ / 16384.0f;
 
-    float absAngleX = atan2(physZ, physY) * 180.0 / PI;
-    float absAngleZ = atan2(physX, physY) * 180.0 / PI;
+        float dt = (now - prevTime) / 1000.0f;
+        prevTime = now;
+        if (dt <= 0.0f || dt > 0.1f) {
+          dt = 0.02f;
+        }
 
-    float finalAngleX = absAngleX - baseX;
-    float finalAngleZ = absAngleZ - baseZ;
+        // Gyroscope integration
+        float gyroRateX = GYRO_X_SIGN * ((rawGX - gyroX_offset) / 65.5f);
+        float gyroRateY = (rawGY - gyroY_offset) / 65.5f;
+        currentAngleY += gyroRateY * dt;
 
-    float dt = (now - prevTime) / 1000.0;
-    prevTime = now;
+        // Accelerometer tilt and total G magnitude (1.0g when still)
+        float absAngleX = atan2f(physZ, physY) * 180.0f / PI;
+        float accelRelX = wrap180(absAngleX - baseX);
+        float accelMag = sqrtf(physX * physX + physY * physY + physZ * physZ);
 
-    float gyroRateY = (physGyroY - gyroY_offset) / 65.5;
-    currentAngleY += gyroRateY * dt;
+        // Adaptive complementary filter: ignore shaky accelerometer during motor vibration
+        bool motorActiveOrSpinningDown = isVibrating || (now - motorStopTime < MOTOR_SPINDOWN_MS);
+        float alpha;
+        if (motorActiveOrSpinningDown) {
+          alpha = 0.997f; // Trust gyro almost exclusively while motor shakes the sensor
+        } else if (fabsf(accelMag - 1.0f) > 0.15f) {
+          alpha = 0.990f; // Reject sudden physical bumps/shocks
+        } else {
+          alpha = 0.940f; // Normal drift correction when still
+        }
 
-    printX = normalize360(finalAngleX);
-    printZ = normalize360(finalAngleZ);
+        filteredAngleX = wrap180(filteredAngleX + gyroRateX * dt);
+        float innovation = wrap180(accelRelX - filteredAngleX);
+        filteredAngleX = wrap180(filteredAngleX + (1.0f - alpha) * innovation);
+
+        printX = normalize360(filteredAngleX);
+        lastValidPrintX = printX;
+      } else {
+        consecutiveReadFailures++;
+        if (consecutiveReadFailures == 3) {
+          // Fast re-wake in case a motor/BLE voltage dip reset MPU6050 to sleep
+          if (configureMPU6050()) {
+            consecutiveReadFailures = 0;
+            prevTime = millis();
+          }
+        } else if (consecutiveReadFailures >= 6 && (now - lastRecoveryAttemptMs >= RECOVERY_RETRY_MS)) {
+          lastRecoveryAttemptMs = now;
+          bleSendLine("[WARN] I2C glitch detected, recovering bus...");
+          recoverI2CBus();
+        }
+      }
+    }
   }
 
   // Handle any command received from phone app over BLE
@@ -500,30 +722,33 @@ void loop() {
     tapCount = 0;
   }
 
-  // Slouch Detection Logic (Forward or Back Slouch, Only when ON)
+  // Slouch Detection Logic (Forward or Back Slouch, Only when ON and sensor valid)
   if (isSystemActive) {
-    if (isPastSlouchThreshold(printX)) {
-      isRecovering = false; // Slouching again resets the 5s optimal-angle hold
-      if (!isSlouching) {
-        isSlouching = true;
-        slouchStartTime = now;
-      }
-      if (!isVibrating && (now - slouchStartTime >= slouchTimeThresholdMs)) {
-        isVibrating = true;
-        digitalWrite(MOTOR_PIN, HIGH);
-      }
-    } else {
-      if (isVibrating && slouchTimeThresholdMs > 0) {
-        if (!isRecovering) {
-          isRecovering = true;
-          recoveryStartTime = now;
-        } else if (now - recoveryStartTime >= RECOVERY_HOLD_MS) {
-          resetSlouchState();
+    if (gotValidSample) {
+      if (isPastSlouchThreshold(printX)) {
+        isRecovering = false;
+        if (!isSlouching) {
+          isSlouching = true;
+          slouchStartTime = now;
+        }
+        if (!isVibrating && (now - slouchStartTime >= slouchTimeThresholdMs)) {
+          isVibrating = true;
         }
       } else {
-        resetSlouchState();
+        if (isVibrating && slouchTimeThresholdMs > 0) {
+          if (!isRecovering) {
+            isRecovering = true;
+            recoveryStartTime = now;
+          } else if (now - recoveryStartTime >= RECOVERY_HOLD_MS) {
+            resetSlouchState();
+          }
+        } else {
+          resetSlouchState();
+        }
       }
     }
+
+    updateMotorOutput();
 
     if (now - lastBleNotifyTime >= 200) {
       lastBleNotifyTime = now;
