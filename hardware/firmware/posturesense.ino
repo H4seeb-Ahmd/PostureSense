@@ -26,12 +26,16 @@ float baseX = 0, baseZ = 0, gyroY_offset = 0;
 float currentAngleY = 0;
 float forwardThresholdX = 25.0;               // Forward slouch threshold [x] (degrees: vibrates from x to 90)
 float backThresholdX = 25.0;                  // Backward slouch threshold [y] (degrees: vibrates from 360-y to 90)
-unsigned long slouchTimeThresholdMs = 5000;  // Default vibration delay (ms)
+unsigned long slouchTimeThresholdMs = 5000;   // Default vibration delay (ms)
+const unsigned long RECOVERY_HOLD_MS = 200;  // Optimal angle hold time to stop vibration when delay > 0
 
 // Temporal & Slouch Logic Variables
 unsigned long prevTime = 0;
 unsigned long slouchStartTime = 0;
+unsigned long recoveryStartTime = 0;
 bool isSlouching = false;
+bool isVibrating = false;
+bool isRecovering = false;
 unsigned long lastBleNotifyTime = 0;
 
 // Button Press, Hold & Multi-Tap Logic Variables
@@ -57,9 +61,17 @@ String pendingBleCommand = "";
 bool hasPendingBleCommand = false;
 
 // Forward declarations
+void resetSlouchState();
 void calibrateSensor();
 void setSystemState(bool active);
 void sendAppTelemetry(float printX);
+
+void resetSlouchState() {
+  isSlouching = false;
+  isVibrating = false;
+  isRecovering = false;
+  digitalWrite(MOTOR_PIN, LOW);
+}
 
 float normalize360(float angle) {
   angle = fmod(angle, 360.0);
@@ -237,8 +249,7 @@ void calibrateSensor() {
 
   currentAngleY = 0.0;
   prevTime = millis();
-  isSlouching = false;
-  digitalWrite(MOTOR_PIN, LOW);
+  resetSlouchState();
 
   bleSendLine("Zeroed! System is at 0, 0, 0");
 }
@@ -248,8 +259,7 @@ void setSystemState(bool active) {
   tapCount = 0;
   isButtonHeld = false;
   longPressTriggered = false;
-  isSlouching = false;
-  digitalWrite(MOTOR_PIN, LOW);
+  resetSlouchState();
 
   if (isSystemActive) {
     bleSendLine(">>> SYSTEM ON (ACTIVE) <<<");
@@ -330,8 +340,7 @@ void applyDelayValue(String rawVal) {
 
   if (newDelayMs >= 0 && newDelayMs <= 120000) {
     slouchTimeThresholdMs = (unsigned long)newDelayMs;
-    isSlouching = false;
-    digitalWrite(MOTOR_PIN, LOW);
+    resetSlouchState();
     bleSendLine("ACK,SET_DELAY_MS:" + String(slouchTimeThresholdMs));
   } else {
     bleSendLine("ERR,DELAY_OUT_OF_RANGE (0..120000 ms)");
@@ -494,17 +503,26 @@ void loop() {
   // Slouch Detection Logic (Forward or Back Slouch, Only when ON)
   if (isSystemActive) {
     if (isPastSlouchThreshold(printX)) {
+      isRecovering = false; // Slouching again resets the 5s optimal-angle hold
       if (!isSlouching) {
         isSlouching = true;
         slouchStartTime = now;
-      } else {
-        if (now - slouchStartTime >= slouchTimeThresholdMs) {
-          digitalWrite(MOTOR_PIN, HIGH);
-        }
+      }
+      if (!isVibrating && (now - slouchStartTime >= slouchTimeThresholdMs)) {
+        isVibrating = true;
+        digitalWrite(MOTOR_PIN, HIGH);
       }
     } else {
-      isSlouching = false;
-      digitalWrite(MOTOR_PIN, LOW);
+      if (isVibrating && slouchTimeThresholdMs > 0) {
+        if (!isRecovering) {
+          isRecovering = true;
+          recoveryStartTime = now;
+        } else if (now - recoveryStartTime >= RECOVERY_HOLD_MS) {
+          resetSlouchState();
+        }
+      } else {
+        resetSlouchState();
+      }
     }
 
     if (now - lastBleNotifyTime >= 200) {
